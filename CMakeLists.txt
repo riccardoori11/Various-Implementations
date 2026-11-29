@@ -361,4 +361,27 @@ endif()
 
 # catch_discover_tests(shared_ptr_tests)
 
+# unordered_map tests: EXCLUDE_FROM_ALL while unordered_map.hpp is being
+# written. Build it with
+#   cmake --build build --target unordered_map_tests && ./build/unordered_map_tests
+# When everything passes, remove EXCLUDE_FROM_ALL and uncomment catch_discover_tests.
+add_executable(unordered_map_tests EXCLUDE_FROM_ALL
+    tests/test_unordered_map.cpp
+)
+
+target_link_libraries(unordered_map_tests
+    PRIVATE
+        implementation
+        Catch2::Catch2WithMain
+)
+
+target_compile_options(unordered_map_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+if(ENABLE_SANITIZERS)
+    target_compile_options(unordered_map_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    target_link_options(unordered_map_tests PRIVATE -fsanitize=address,undefined)
+endif()
+
+# catch_discover_tests(unordered_map_tests)
+
 endif() # PROJECT_IS_TOP_LEVEL
