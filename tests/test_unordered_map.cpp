@@ -120,6 +120,16 @@ struct Tracked {
     Tracked(Tracked&& o) noexcept : v(o.v) { ++copies_or_moves; }
 };
 
+// Throws once `budget` calls have been used up (-1 = never throws).
+struct ThrowingHash {
+    static inline int budget = -1;
+    std::size_t operator()(int k) const {
+        if (budget == 0) throw std::runtime_error("hash");
+        if (budget > 0) --budget;
+        return static_cast<std::size_t>(k);
+    }
+};
+
 // Same shapes as the compiler's types.
 enum class TokenType { INT, DOUBLE, BOOL, FLOAT, RETURN, IF, ELSE, TRUE, FALSE };
 
@@ -711,4 +721,43 @@ TEST_CASE("unordered_map: no leaks or double destroys", "[unordered_map]") {
         m = std::move(copy);
     }
     CHECK(Counted::alive == 0);
+}
+
+TEST_CASE("unordered_map: a throw while growing leaves the map unchanged", "[unordered_map]") {
+    int failures = 0;
+    for (int budget = 0; budget < 100; ++budget) {
+        ThrowingHash::budget = -1;
+        ricc::unordered_map<int, int, ThrowingHash> m;
+        m[0] = 0;
+        while (m.size() < m.bucket_count()) m[static_cast<int>(m.size())] = 0;   // full
+        const auto full = m.size();
+
+        ThrowingHash::budget = budget;
+        bool threw = false;
+        try {
+            m[1000] = 1;   // has to grow
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        ThrowingHash::budget = -1;
+
+        failures += threw;
+        CHECK(m.size() == (threw ? full : full + 1));
+        CHECK(m.contains(1000) != threw);
+        for (int i = 0; i < static_cast<int>(full); ++i) CHECK(m.contains(i));
+        CHECK(static_cast<std::size_t>(std::distance(m.begin(), m.end())) == m.size());
+    }
+    CHECK(failures > 0);
+    CHECK(failures < 100);
+}
+
+TEST_CASE("unordered_map: a moved-from map can be used without clear()", "[unordered_map]") {
+    ricc::unordered_map<int, int> a{{1, 1}};
+    ricc::unordered_map<int, int> b(std::move(a));
+    CHECK(a.load_factor() == 0.0f);
+    CHECK_FALSE(a.contains(1));
+    CHECK(a.erase(1) == 0);
+    a.emplace(2, 2);
+    CHECK(a.at(2) == 2);
+    CHECK(b.at(1) == 1);
 }
