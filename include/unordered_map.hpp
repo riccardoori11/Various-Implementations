@@ -1,11 +1,13 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <ranges>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -25,6 +27,8 @@ public:
 private:
 
 		static constexpr std::size_t INIT_SIZE{16};
+		// average nodes per bucket allowed before the map grows
+		static constexpr float MAX_LOAD_FACTOR{1.0f};
 
 		struct Node{
 				Node* next{nullptr};
@@ -87,6 +91,7 @@ template <bool IsConst>
 class Iter{
 
 		friend class Iter<!IsConst>;
+		friend class unordered_map;
 
 		Node* curr{};
 		const std::vector<Node*>* bucket_ptr{};
@@ -158,15 +163,39 @@ using const_iterator = Iter<true>;
 
 private:
 
-		// puts a new node at the front of bucket idx.
+		// links a node at the front of bucket idx, growing first if the map is full.
 		// the caller has already checked that the key is not in the map.
-		template <typename... Args>
-		iterator insert_node(std::size_t idx, Args&&... args){
-				Node* node = new Node(std::forward<Args>(args)...);
+		// unique_ptr: growing can throw, and until then nobody else owns the node
+		iterator link_node(std::size_t idx, std::unique_ptr<Node> new_node){
+				if (static_cast<double>(size_ + 1) > MAX_LOAD_FACTOR * static_cast<double>(buckets.size())){
+						rehash(buckets.size() * 2);
+						// the bucket count changed, so the key belongs somewhere else now
+						idx = bucket_index(new_node->pair.first);
+				}
+				Node* node = new_node.release();
 				node->next = buckets[idx];
 				buckets[idx] = node;
 				++size_;
 				return iterator{node,&buckets,idx};
+		}
+
+		template <typename... Args>
+		iterator insert_node(std::size_t idx, Args&&... args){
+				return link_node(idx, std::make_unique<Node>(std::forward<Args>(args)...));
+		}
+
+		// K is const Key& or Key. The key and args are only used (moved from)
+		// if the key is not in the map yet.
+		template <typename K, typename... Args>
+		std::pair<iterator, bool> try_emplace_key(K&& key, Args&&... args){
+				ensure_buckets();
+				std::size_t idx = bucket_index(key);
+				if (Node* node = find_node(key, idx)){
+						return {iterator{node,&buckets,idx}, false};
+				}
+				return {insert_node(idx, std::piecewise_construct,
+								std::forward_as_tuple(std::forward<K>(key)),
+								std::forward_as_tuple(std::forward<Args>(args)...)), true};
 		}
 
 public:
@@ -255,6 +284,67 @@ bool empty() const noexcept {
 		return size_ == 0;
 }
 
+size_type bucket_count() const noexcept {
+		return buckets.size();
+}
+
+float max_load_factor() const noexcept {
+		return MAX_LOAD_FACTOR;
+}
+
+float load_factor() const noexcept {
+		if (buckets.empty()){
+				return 0.0f;
+		}
+		return static_cast<float>(size_) / static_cast<float>(buckets.size());
+}
+
+// changes the bucket count to at least count, and never below what
+// max_load_factor needs. Invalidates iterators, but only relinks the nodes,
+// so pointers and references to elements stay valid.
+void rehash(size_type count)
+{
+		const auto needed = static_cast<size_type>(std::ceil(static_cast<double>(size_) / MAX_LOAD_FACTOR));
+		count = std::max({count, needed, INIT_SIZE});
+		if (count == buckets.size()){
+				return;
+		}
+
+		// everything that can throw (allocating, hashing) happens before the
+		// first node is touched, so a throw leaves the map as it was
+		std::vector<Node*> new_buckets(count, nullptr);
+		std::vector<std::size_t> new_index;
+		new_index.reserve(size_);
+		for (Node* head : buckets){
+				for (Node* curr = head; curr != nullptr; curr = curr->next){
+						new_index.push_back(functor(curr->pair.first) % count);
+				}
+		}
+
+		// same walk again, moving each node to the front of its new bucket
+		std::size_t i{};
+		for (Node* head : buckets){
+				Node* curr = head;
+				while (curr != nullptr){
+						Node* next = curr->next;
+						Node*& new_head = new_buckets[new_index[i++]];
+						curr->next = new_head;
+						new_head = curr;
+						curr = next;
+				}
+		}
+		buckets.swap(new_buckets);
+}
+
+// makes room for count elements, so inserting up to that many never rehashes
+void reserve(size_type count)
+{
+		const auto needed = static_cast<size_type>(std::ceil(static_cast<double>(count) / MAX_LOAD_FACTOR));
+		if (needed > buckets.size()){
+				rehash(needed);
+		}
+}
+
 iterator begin(){
 		if (size_ == 0){
 				return end();
@@ -324,28 +414,141 @@ std::pair<iterator, bool> insert(value_type&& kv)
 		return {insert_node(idx, std::move(kv)), true};
 }
 
+// builds the element from args first (that's the only way to know its key),
+// and throws it away if the key is already there
+template <typename... Args>
+std::pair<iterator, bool> emplace(Args&&... args)
+{
+		auto node = std::make_unique<Node>(std::forward<Args>(args)...);
+		ensure_buckets();
+		std::size_t idx = bucket_index(node->pair.first);
+		if (Node* existing = find_node(node->pair.first, idx)){
+				return {iterator{existing,&buckets,idx}, false};
+		}
+		return {link_node(idx, std::move(node)), true};
+}
+
+// like emplace, but args are left alone if the key is already there
+template <typename... Args>
+std::pair<iterator, bool> try_emplace(const Key& key, Args&&... args)
+{
+		return try_emplace_key(key, std::forward<Args>(args)...);
+}
+
+template <typename... Args>
+std::pair<iterator, bool> try_emplace(Key&& key, Args&&... args)
+{
+		return try_emplace_key(std::move(key), std::forward<Args>(args)...);
+}
+
+// forwarding value twice is fine: try_emplace only uses it when it inserts
+template <typename M>
+std::pair<iterator, bool> insert_or_assign(const Key& key, M&& value)
+{
+		auto result = try_emplace_key(key, std::forward<M>(value));
+		if (!result.second){
+				result.first->second = std::forward<M>(value);
+		}
+		return result;
+}
+
+template <typename M>
+std::pair<iterator, bool> insert_or_assign(Key&& key, M&& value)
+{
+		auto result = try_emplace_key(std::move(key), std::forward<M>(value));
+		if (!result.second){
+				result.first->second = std::forward<M>(value);
+		}
+		return result;
+}
+
 // returns the value for key, inserting a value-initialized T first if needed
 T& operator[](const Key& key)
 {
-		ensure_buckets();
-		std::size_t idx = bucket_index(key);
-		if (Node* node = find_node(key, idx)){
-				return node->pair.second;
-		}
-		return insert_node(idx, std::piecewise_construct,
-						std::forward_as_tuple(key), std::forward_as_tuple())->second;
+		return try_emplace_key(key).first->second;
 }
 
 T& operator[](Key&& key)
 {
-		ensure_buckets();
-		std::size_t idx = bucket_index(key);
-		if (Node* node = find_node(key, idx)){
-				return node->pair.second;
+		return try_emplace_key(std::move(key)).first->second;
+}
+
+bool contains(const Key& key) const
+{
+		return find(key) != end();
+}
+
+// keys are unique, so this is 0 or 1
+size_type count(const Key& key) const
+{
+		return contains(key) ? 1 : 0;
+}
+
+T& at(const Key& key)
+{
+		auto it = find(key);
+		if (it == end()){
+				throw std::out_of_range("ricc::unordered_map::at: key not found");
 		}
-		return insert_node(idx, std::piecewise_construct,
-						std::forward_as_tuple(std::move(key)), std::forward_as_tuple())->second;
+		return it->second;
+}
+
+const T& at(const Key& key) const
+{
+		auto it = find(key);
+		if (it == end()){
+				throw std::out_of_range("ricc::unordered_map::at: key not found");
+		}
+		return it->second;
+}
+
+// removes the element pos points at and returns the one after it
+iterator erase(const_iterator pos)
+{
+		Node* node = pos.curr;
+		iterator next{node->next,&buckets,pos.index};
+
+		// walk to the pointer that points at node (bucket head or a ->next)
+		Node** link = &buckets[pos.index];
+		while (*link != node){
+				link = &(*link)->next;
+		}
+		*link = node->next;
+		delete node;
+		--size_;
+		return next;
+}
+
+iterator erase(iterator pos)
+{
+		return erase(const_iterator{pos});
+}
+
+// returns how many elements were removed (0 or 1)
+size_type erase(const Key& key)
+{
+		auto it = find(key);
+		if (it == end()){
+				return 0;
+		}
+		erase(it);
+		return 1;
+}
+
+// same keys with the same values; the order doesn't matter
+friend bool operator==(const unordered_map& a, const unordered_map& b)
+{
+		if (a.size_ != b.size_){
+				return false;
+		}
+		for (const auto& kv : a){
+				auto it = b.find(kv.first);
+				if (it == b.end() || !(it->second == kv.second)){
+						return false;
+				}
+		}
+		return true;
 }
 };
 
-};
+}

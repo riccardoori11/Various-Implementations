@@ -361,12 +361,10 @@ endif()
 
 # catch_discover_tests(shared_ptr_tests)
 
-# unordered_map tests: EXCLUDE_FROM_ALL while unordered_map.hpp is being
-# written. Build it with
-#   cmake --build build --target unordered_map_tests && ./build/unordered_map_tests
-# When everything passes, remove EXCLUDE_FROM_ALL and uncomment catch_discover_tests.
-add_executable(unordered_map_tests EXCLUDE_FROM_ALL
+# unordered_map / unordered_set tests (the set is built on the map).
+add_executable(unordered_map_tests
     tests/test_unordered_map.cpp
+    tests/test_unordered_set.cpp
 )
 
 target_link_libraries(unordered_map_tests
@@ -382,6 +380,6 @@ if(ENABLE_SANITIZERS)
     target_link_options(unordered_map_tests PRIVATE -fsanitize=address,undefined)
 endif()
 
-# catch_discover_tests(unordered_map_tests)
+catch_discover_tests(unordered_map_tests)
 
 endif() # PROJECT_IS_TOP_LEVEL
